@@ -48,7 +48,9 @@ static NSString *StatusText(OSStatus status) {
 }
 
 // Virtual device fetch interval while streaming, and while the stream is suspended (lowPower)
-static const uint64_t kPollIntervalNs = 10 * NSEC_PER_MSEC;
+// 20 ms: each fetch is a call into coreaudiod and the driver, and at 10 ms these calls were most of the app's own CPU time while
+// streaming (sampled 2026-11-30: 4.5 % of a core); the headphones buffer about 200 ms
+static const uint64_t kPollIntervalNs = 20 * NSEC_PER_MSEC;
 static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
 
 - (instancetype)initWithError:(NSString **)error {
@@ -344,7 +346,7 @@ static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
     return frames;
 }
 
-// Every 10ms, fetch newly written sound from the driver's ring buffer (the headphones buffer about 220ms, so a 10ms fetch interval does not affect continuity)
+// Every 20 ms (kPollIntervalNs), fetch newly written sound from the driver's ring buffer (the headphones buffer about 220ms, so a 10ms fetch interval does not affect continuity)
 - (void)startPolling {
     _cursor = -1;
     _generation = 0;

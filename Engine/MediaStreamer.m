@@ -28,7 +28,7 @@ static const double kStallSeconds = 3;
 // Reporting it to adaptive bitrate would make it wrongly drop a tier and also lock out the tier it just tried (2026-10-14 00:41:05)
 static const double kDepthWarmupSeconds = 1;
 // Pacing. A file or test tone is paced by a 2 ms clock. Live capture from the virtual device is event driven instead: the
-// capture announces each fetch (every 10 ms, SystemAudioSource dataSignal), and the 2 ms timer runs only while a packet waits
+// capture announces each fetch (every 20 ms, SystemAudioSource dataSignal), and the 2 ms timer runs only while a packet waits
 // for the send buffer to empty; otherwise a slow timer keeps the bitrate, stats and stall checks going. Before, the 2 ms
 // strict timer woke the CPU 500 times a second for the whole session, most of the time with nothing to send
 static const uint64_t kFastPumpNs = 2 * NSEC_PER_MSEC;
@@ -350,7 +350,8 @@ static const uint64_t kSlowPumpNs = 50 * NSEC_PER_MSEC;
         return depth;
     }
     if (!_capture || _packets == 0) return depth;
-    double backlog = (double)[_source availableFrames] - _rate * 0.012;
+    // Fetch jitter: the virtual device is fetched every 20 ms (SystemAudio kPollIntervalNs), so up to ~22 ms can sit there normally
+    double backlog = (double)[_source availableFrames] - _rate * (_eventDriven ? 0.022 : 0.012);
     if (backlog > 0 && framesPerPacket > 0) depth += (NSUInteger)(backlog / framesPerPacket);
     return depth;
 }
