@@ -44,7 +44,12 @@ static NSString *StatusText(OSStatus status) {
     dispatch_source_t _pollTimer;
     int64_t _cursor;
     uint64_t _generation;
+    BOOL _lowPower;
 }
+
+// Virtual device fetch interval while streaming, and while the stream is suspended (lowPower)
+static const uint64_t kPollIntervalNs = 10 * NSEC_PER_MSEC;
+static const uint64_t kLowPowerPollIntervalNs = 100 * NSEC_PER_MSEC;
 
 - (instancetype)initWithError:(NSString **)error {
     if (!(self = [super init])) return nil;
@@ -346,11 +351,32 @@ static NSString *StatusText(OSStatus status) {
     atomic_store(&_lastSoundTicks, mach_absolute_time());
     _pollQueue = dispatch_queue_create("aptx.device-poll", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     _pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pollQueue);
-    dispatch_source_set_timer(_pollTimer, DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC, NSEC_PER_MSEC);
+    [self applyPollInterval];
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(_pollTimer, ^{ [weakSelf poll]; });
     dispatch_resume(_pollTimer);
     _running = YES;
+}
+
+- (void)applyPollInterval {
+    if (!_pollTimer) return;
+    uint64_t interval = _lowPower ? kLowPowerPollIntervalNs : kPollIntervalNs;
+    // Leeway lets the system batch the wakeups with others; 10 % of the interval keeps fetches well inside the headphones' ~200 ms buffer
+    dispatch_source_set_timer(_pollTimer, DISPATCH_TIME_NOW, interval, MAX(interval / 10, NSEC_PER_MSEC));
+}
+
+- (BOOL)signalsData {
+    return _pollMode;
+}
+
+- (BOOL)lowPower {
+    return _lowPower;
+}
+
+- (void)setLowPower:(BOOL)lowPower {
+    if (_lowPower == lowPower) return;
+    _lowPower = lowPower;
+    [self applyPollInterval];
 }
 
 - (void)poll {
@@ -372,6 +398,8 @@ static NSString *StatusText(OSStatus status) {
         _generation = header.generation;
         _cursor = (int64_t)(header.startSample + header.frames);
         [self appendInterleaved:(const float *)(CFDataGetBytePtr(data) + sizeof(header)) frames:header.frames];
+        dispatch_source_t signal = header.frames ? self.dataSignal : nil;
+        if (signal) dispatch_source_merge_data(signal, 1);
     }
     CFRelease(data);
 }

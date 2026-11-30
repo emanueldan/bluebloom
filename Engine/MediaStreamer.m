@@ -27,6 +27,12 @@ static const double kStallSeconds = 3;
 // at the moment of resume), but headphones only start consuming a while after START (Bathys: writes block until about 0.53 s).
 // Reporting it to adaptive bitrate would make it wrongly drop a tier and also lock out the tier it just tried (2026-10-14 00:41:05)
 static const double kDepthWarmupSeconds = 1;
+// Pacing. A file or test tone is paced by a 2 ms clock. Live capture from the virtual device is event driven instead: the
+// capture announces each fetch (every 10 ms, SystemAudioSource dataSignal), and the 2 ms timer runs only while a packet waits
+// for the send buffer to empty; otherwise a slow timer keeps the bitrate, stats and stall checks going. Before, the 2 ms
+// strict timer woke the CPU 500 times a second for the whole session, most of the time with nothing to send
+static const uint64_t kFastPumpNs = 2 * NSEC_PER_MSEC;
+static const uint64_t kSlowPumpNs = 50 * NSEC_PER_MSEC;
 
 @implementation MediaStreamer {
     L2CAPSocket *_socket;
@@ -35,6 +41,9 @@ static const double kDepthWarmupSeconds = 1;
     NSString *_label;
     dispatch_queue_t _queue;
     dispatch_source_t _timer;
+    dispatch_source_t _wake;   // event-driven mode: merged by the capture source when new sound arrives
+    BOOL _eventDriven;
+    BOOL _fastPump;
     NSMutableData *_pcm;
     NSMutableArray<NSData *> *_pending;
     BOOL _capture;
@@ -82,6 +91,7 @@ static const double kDepthWarmupSeconds = 1;
         _encoder = encoder;
         _label = [label copy];
         _capture = [source respondsToSelector:@selector(availableFrames)];
+        _eventDriven = _capture && [source isKindOfClass:SystemAudioSource.class] && ((SystemAudioSource *)source).signalsData;
         _pcm = [NSMutableData dataWithLength:encoder.framesPerCall * kPCMBytesPerSample];
         _pending = [NSMutableArray array];
         _queue = dispatch_queue_create("bluebloom.media", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -96,6 +106,10 @@ static const double kDepthWarmupSeconds = 1;
 
 - (void)dealloc {
     if (_timer) dispatch_source_cancel(_timer);
+    if (_wake) {
+        ((SystemAudioSource *)_source).dataSignal = nil;
+        dispatch_source_cancel(_wake);
+    }
 }
 
 - (double)recentKbps {
@@ -119,9 +133,22 @@ static const double kDepthWarmupSeconds = 1;
         self->_lateFrames = 0;
         self->_lateSettled = NO;
         self->_stallReported = NO;
-        self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, self->_queue);
-        dispatch_source_set_timer(self->_timer, DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC, NSEC_PER_MSEC / 2);
         __weak typeof(self) weakSelf = self;
+        if (self->_eventDriven) {
+            self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
+            self->_fastPump = YES;
+            [self setFastPump:NO];
+            self->_wake = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_OR, 0, 0, self->_queue);
+            dispatch_source_set_event_handler(self->_wake, ^{
+                typeof(self) strongSelf = weakSelf;
+                if (strongSelf && strongSelf->_timer) [strongSelf pump];
+            });
+            dispatch_resume(self->_wake);
+            ((SystemAudioSource *)self->_source).dataSignal = self->_wake;
+        } else {
+            self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, self->_queue);
+            dispatch_source_set_timer(self->_timer, DISPATCH_TIME_NOW, kFastPumpNs, NSEC_PER_MSEC / 2);
+        }
         dispatch_source_set_event_handler(self->_timer, ^{ [weakSelf pump]; });
         dispatch_resume(self->_timer);
     });
@@ -175,10 +202,23 @@ static const double kDepthWarmupSeconds = 1;
 }
 
 - (void)stopTimer {
+    if (_wake) {
+        ((SystemAudioSource *)_source).dataSignal = nil;
+        dispatch_source_cancel(_wake);
+        _wake = nil;
+    }
     if (_timer) {
         dispatch_source_cancel(_timer);
         _timer = nil;
     }
+}
+
+// Event-driven mode: the 2 ms timer only while a packet waits for the send buffer, the slow one otherwise
+- (void)setFastPump:(BOOL)fast {
+    if (!_timer || fast == _fastPump) return;
+    _fastPump = fast;
+    uint64_t interval = fast ? kFastPumpNs : kSlowPumpNs;
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, fast ? NSEC_PER_MSEC / 2 : 10 * NSEC_PER_MSEC);
 }
 
 - (void)fail:(NSString *)reason {
@@ -281,6 +321,7 @@ static const double kDepthWarmupSeconds = 1;
         _kbpsBytes = _bytes;
     }
     if (elapsed - _lastStatsTime >= (_capture ? 10 : 2)) [self logStats:elapsed];
+    if (_eventDriven) [self setFastPump:_pending.count > 0 && !_failed];
 }
 
 - (void)checkStall:(double)elapsed {
